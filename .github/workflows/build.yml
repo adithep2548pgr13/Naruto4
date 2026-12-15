@@ -145,12 +145,28 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install lz4 capstone fonttools zbic nsz "backports.zstd; python_version < '3.14'"
 
-      - name: Patch Xcode SDK compatibility, GL capture timeout, and default env
+      - name: Patch Xcode SDK compatibility, hard 30 FPS lock, fixed gear button, and center 3-bar layout button
         run: |
           python3 - << 'EOF'
           import os, re
 
           root = "nx2apple/engine/dm"
+
+          detected_layout_sel = ""
+          for dirpath, _, filenames in os.walk(root):
+              for fn in sorted(filenames):
+                  if not fn.endswith((".m", ".mm")):
+                      continue
+                  fpath = os.path.join(dirpath, fn)
+                  with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                      src = f.read()
+                  m_lay = re.search(r'(?:Controller\s+layout|Touch\s+layout|Edit\s+layout)[\s\S]{0,400}?@selector\(\s*([A-Za-z0-9_:]+)\s*\)', src, re.IGNORECASE)
+                  if m_lay:
+                      detected_layout_sel = m_lay.group(1)
+                      print(f"Detected Controller layout selector: {detected_layout_sel} in {fpath}")
+                      break
+              if detected_layout_sel:
+                  break
 
           for dirpath, _, filenames in os.walk(root):
               for fn in filenames:
@@ -202,67 +218,373 @@ jobs:
           helper_code = """
           #include <sys/stat.h>
           #if TARGET_OS_IPHONE
+          #import <UIKit/UIKit.h>
+          #import <Metal/Metal.h>
+          #import <mach/mach_time.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
           #define dm_ci_no_mtl4() (0)
-          __attribute__((constructor))
-          static void dm_ios_ensure_env_file(void) {
-              const char *home = getenv("HOME");
-              if (!home || !*home) return;
-              char docs_dir[1024];
-              char env_path[1024];
-              snprintf(docs_dir, sizeof(docs_dir), "%s/Documents", home);
-              mkdir(docs_dir, 0755);
-              snprintf(env_path, sizeof(env_path), "%s/Documents/env", home);
-              struct stat st;
-              if (stat(env_path, &st) == 0 && st.st_size > 0) {
-                  return;
+          #define DM_DETECTED_LAYOUT_SEL @"__DM_LAYOUT_SEL__"
+
+          static void dm_pace_frame(void) {
+              const char *lim = getenv("DM_FPS_LIMIT");
+              int fps = (lim && *lim) ? atoi(lim) : 30;
+              if (fps <= 0) fps = 30;
+              if (fps > 120) return;
+
+              static mach_timebase_info_data_t tb = {0, 0};
+              if (tb.denom == 0) mach_timebase_info(&tb);
+
+              uint64_t interval_ns = 1000000000ULL / (uint64_t)fps;
+              uint64_t interval_ticks = (interval_ns * tb.denom) / tb.numer;
+
+              static uint64_t last_ticks = 0;
+              uint64_t now = mach_absolute_time();
+              if (last_ticks != 0) {
+                  uint64_t target = last_ticks + interval_ticks;
+                  if (now < target) {
+                      mach_wait_until(target);
+                      now = mach_absolute_time();
+                  }
               }
-              FILE *f = fopen(env_path, "w");
-              if (!f) return;
-              fputs(
-                  "DM_FPS_LIMIT=0\\n"
-                  "DM_NVN_TEX_MIP_SKIP=0\\n"
-                  "DM_FRAMEGEN=0\\n"
-                  "DM_OPMODE=1\\n"
-                  "DM_PRESENT_UPSCALE=off\\n"
-                  "DM_HDR=0\\n"
-                  "DM_LANG=en-GB\\n"
-                  "DM_VIEWPORT_CUSTOM=0\\n"
-                  "DM_VIEWPORT_SCALE=1.00\\n"
-                  "DM_VIEWPORT_X=0\\n"
-                  "DM_VIEWPORT_Y=0\\n"
-                  "DM_ROTATION=auto\\n"
-                  "DM_SHOW_FPS=1\\n"
-                  "DM_AUDIO_MIX=0\\n"
-                  "DM_TOUCH_HAPTICS=1\\n"
-                  "DM_TOUCH_SIZE=medium\\n"
-                  "DM_TOUCH_STICK=corner\\n"
-                  "DM_MENU_BUTTON=dim\\n"
-                  "DM_RUMBLE=1\\n"
-                  "DM_RUMBLE_GAIN=1.0\\n"
-                  "DM_RUMBLE_MIN=0\\n"
-                  "DM_PAD_PRESS_TO_JOIN=0\\n"
-                  "DM_PAD_LETTERS=0\\n"
-                  "DM_STICK_DEADZONE_L=default\\n"
-                  "DM_STICK_DEADZONE_R=default\\n"
-                  "DM_SW2=0\\n"
-                  "DM_NETWORK=off\\n"
-                  "DM_PRESENT_SNAP=0\\n"
-                  "DM_PSO_MTL4=0\\n"
-                  "DM_PSO_PREBUILD=1\\n"
-                  "DM_PSO_WARM_MAX=0\\n"
-                  "DM_NVN_ENC_THREAD=1\\n"
-                  "DM_NVN_PREFETCH=1\\n"
-                  "DM_METAL_HUD=0\\n",
-                  f
-              );
-              fclose(f);
+              last_ticks = now;
+          }
+
+          static IMP orig_presentDrawable = NULL;
+          static void swizzled_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+              dm_pace_frame();
+              if (orig_presentDrawable) {
+                  ((void (*)(id, SEL, id<MTLDrawable>))orig_presentDrawable)(self, _cmd, drawable);
+              }
+          }
+
+          static IMP orig_presentDrawableAtTime = NULL;
+          static void swizzled_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval presentationTime) {
+              dm_pace_frame();
+              if (orig_presentDrawableAtTime) {
+                  ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAtTime)(self, _cmd, drawable, presentationTime);
+              }
+          }
+
+          static IMP orig_presentDrawableAfterMin = NULL;
+          static void swizzled_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval duration) {
+              dm_pace_frame();
+              if (orig_presentDrawableAfterMin) {
+                  ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))orig_presentDrawableAfterMin)(self, _cmd, drawable, duration);
+              }
+          }
+
+          static void dm_install_fps_limiter(void) {
+              static dispatch_once_t onceToken;
+              dispatch_once(&onceToken, ^{
+                  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+                  if (!dev) return;
+                  id<MTLCommandQueue> q = [dev newCommandQueue];
+                  id<MTLCommandBuffer> cb = [q commandBuffer];
+                  Class cls = object_getClass(cb);
+                  if (!cls) return;
+
+                  Method m1 = class_getInstanceMethod(cls, @selector(presentDrawable:));
+                  if (m1) {
+                      orig_presentDrawable = method_setImplementation(m1, (IMP)swizzled_presentDrawable);
+                  }
+                  Method m2 = class_getInstanceMethod(cls, @selector(presentDrawable:atTime:));
+                  if (m2) {
+                      orig_presentDrawableAtTime = method_setImplementation(m2, (IMP)swizzled_presentDrawableAtTime);
+                  }
+                  Method m3 = class_getInstanceMethod(cls, @selector(presentDrawable:afterMinimumDuration:));
+                  if (m3) {
+                      orig_presentDrawableAfterMin = method_setImplementation(m3, (IMP)swizzled_presentDrawableAfterMin);
+                  }
+              });
+          }
+
+          static void dm_write_file_force_30fps(const char *src, const char *dst) {
+              FILE *in = fopen(src, "rb");
+              if (!in) return;
+              fseek(in, 0, SEEK_END);
+              long sz = ftell(in);
+              fseek(in, 0, SEEK_SET);
+              if (sz <= 0 || sz > 262144) { fclose(in); return; }
+              char *buf = (char *)malloc((size_t)sz + 1);
+              if (!buf) { fclose(in); return; }
+              size_t n = fread(buf, 1, (size_t)sz, in);
+              fclose(in);
+              buf[n] = '\\0';
+
+              NSString *str = [NSString stringWithUTF8String:buf];
+              free(buf);
+              if (!str) return;
+
+              NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:@"(?m)^\\\\s*DM_FPS_LIMIT\\\\s*=.*$" options:0 error:nil];
+              NSString *patched = nil;
+              if ([rx numberOfMatchesInString:str options:0 range:NSMakeRange(0, str.length)] > 0) {
+                  patched = [rx stringByReplacingMatchesInString:str options:0 range:NSMakeRange(0, str.length) withTemplate:@"DM_FPS_LIMIT=30"];
+              } else {
+                  patched = [NSString stringWithFormat:@"DM_FPS_LIMIT=30\\n%@", str];
+              }
+              NSData *outData = [patched dataUsingEncoding:NSUTF8StringEncoding];
+              if (!outData) return;
+
+              FILE *out = fopen(dst, "wb");
+              if (!out) return;
+              fwrite(outData.bytes, 1, outData.length, out);
+              fclose(out);
+              if (strcmp(src, dst) != 0) {
+                  FILE *outSrc = fopen(src, "wb");
+                  if (outSrc) {
+                      fwrite(outData.bytes, 1, outData.length, outSrc);
+                      fclose(outSrc);
+                  }
+              }
+          }
+
+          static const void *kDMGearLockedCenterKey = &kDMGearLockedCenterKey;
+          static const NSInteger kDMCenterLayoutBtnTag = 948271;
+
+          @interface DMCenterLayoutTrigger : NSObject
+          + (instancetype)shared;
+          - (void)startOverlayGuard;
+          - (void)onCenterThreeBarTapped:(UIButton *)sender;
+          @end
+
+          @implementation DMCenterLayoutTrigger
+          + (instancetype)shared {
+              static DMCenterLayoutTrigger *inst = nil;
+              static dispatch_once_t onceToken;
+              dispatch_once(&onceToken, ^{
+                  inst = [[DMCenterLayoutTrigger alloc] init];
+              });
+              return inst;
+          }
+
+          - (UIWindow *)activeKeyWindow {
+              for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                  if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                  UIWindowScene *ws = (UIWindowScene *)scene;
+                  for (UIWindow *w in ws.windows) {
+                      if (w.isKeyWindow) return w;
+                  }
+                  if (ws.windows.firstObject) return ws.windows.firstObject;
+              }
+              return nil;
+          }
+
+          - (void)collectViewsIn:(UIView *)root into:(NSMutableArray<UIView *> *)list {
+              if (!root) return;
+              [list addObject:root];
+              for (UIView *sub in root.subviews) {
+                  [self collectViewsIn:sub into:list];
+              }
+          }
+
+          - (BOOL)isGearSettingsControl:(UIView *)v inWindow:(UIWindow *)win {
+              if (!v || v.tag == kDMCenterLayoutBtnTag || v.hidden || v.alpha < 0.05) return NO;
+              if (![v isKindOfClass:[UIControl class]] && v.gestureRecognizers.count == 0) return NO;
+              CGRect r = [v convertRect:v.bounds toView:win];
+              if (r.size.width < 20 || r.size.width > 80 || r.size.height < 20 || r.size.height > 80) return NO;
+              CGFloat midX = CGRectGetMidX(r);
+              CGFloat midY = CGRectGetMidY(r);
+              CGFloat screenW = win.bounds.size.width;
+              if (midY > 95.0 || fabs(midX - screenW * 0.5) > 26.0) return NO;
+              if ([v isKindOfClass:[UIButton class]]) {
+                  UIButton *b = (UIButton *)v;
+                  NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+                  if ([t isEqualToString:@"-"] || [t isEqualToString:@"+"]) return NO;
+              }
+              return YES;
+          }
+
+          - (void)enforceGearLockAndCenterButton {
+              UIWindow *win = [self activeKeyWindow];
+              if (!win || win.bounds.size.width <= 0 || win.bounds.size.height <= 0) return;
+
+              NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+              [self collectViewsIn:win into:allViews];
+
+              for (UIView *v in allViews) {
+                  if ([self isGearSettingsControl:v inWindow:win]) {
+                      NSValue *saved = objc_getAssociatedObject(v, kDMGearLockedCenterKey);
+                      if (!saved) {
+                          objc_setAssociatedObject(v, kDMGearLockedCenterKey, [NSValue valueWithCGPoint:v.center], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                      } else {
+                          CGPoint lockedPt = [saved CGPointValue];
+                          if (hypot(v.center.x - lockedPt.x, v.center.y - lockedPt.y) > 0.5) {
+                              v.center = lockedPt;
+                          }
+                      }
+                  }
+              }
+
+              UIButton *barBtn = (UIButton *)[win viewWithTag:kDMCenterLayoutBtnTag];
+              if (!barBtn) {
+                  barBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                  barBtn.tag = kDMCenterLayoutBtnTag;
+                  barBtn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.65];
+                  barBtn.layer.cornerRadius = 18.0;
+                  barBtn.layer.borderWidth = 1.0;
+                  barBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+                  barBtn.tintColor = [UIColor whiteColor];
+                  UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+                  UIImage *icon = [UIImage systemImageNamed:@"line.3.horizontal" withConfiguration:cfg];
+                  if (icon) {
+                      [barBtn setImage:icon forState:UIControlStateNormal];
+                  } else {
+                      [barBtn setTitle:@"≡" forState:UIControlStateNormal];
+                      barBtn.titleLabel.font = [UIFont boldSystemFontOfSize:18.0];
+                  }
+                  [barBtn addTarget:self action:@selector(onCenterThreeBarTapped:) forControlEvents:UIControlEventTouchUpInside];
+                  [win addSubview:barBtn];
+              }
+              CGFloat safeBottom = win.safeAreaInsets.bottom;
+              CGFloat btnSize = 36.0;
+              CGFloat targetX = (win.bounds.size.width - btnSize) * 0.5;
+              CGFloat targetY = win.bounds.size.height - safeBottom - btnSize - 10.0;
+              CGRect expectedFrame = CGRectMake(targetX, targetY, btnSize, btnSize);
+              if (!CGRectEqualToRect(barBtn.frame, expectedFrame)) {
+                  barBtn.frame = expectedFrame;
+              }
+              [win bringSubviewToFront:barBtn];
+          }
+
+          - (void)onCenterThreeBarTapped:(UIButton *)sender {
+              UIWindow *win = [self activeKeyWindow];
+              if (!win) return;
+
+              NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+              [self collectViewsIn:win into:allViews];
+
+              for (UIView *v in allViews) {
+                  if (![v isKindOfClass:[UIButton class]] || v.hidden) continue;
+                  UIButton *b = (UIButton *)v;
+                  NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+                  if ([t isEqualToString:@"บันทึก"] || [t isEqualToString:@"Save"] || [t isEqualToString:@"Done"]) {
+                      [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                      return;
+                  }
+              }
+
+              NSString *selStr = DM_DETECTED_LAYOUT_SEL;
+              if (selStr.length > 0 && ![selStr hasPrefix:@"__DM_"]) {
+                  SEL sel = NSSelectorFromString(selStr);
+                  UIResponder *r = win.rootViewController;
+                  while (r) {
+                      if ([r respondsToSelector:sel]) {
+                          ((void (*)(id, SEL))objc_msgSend)(r, sel);
+                          return;
+                      }
+                      r = r.nextResponder;
+                  }
+              }
+
+              for (UIView *v in allViews) {
+                  if ([self isGearSettingsControl:v inWindow:win] && [v isKindOfClass:[UIControl class]]) {
+                      [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                          UIViewController *topVC = win.rootViewController;
+                          while (topVC.presentedViewController) {
+                              topVC = topVC.presentedViewController;
+                          }
+                          if ([topVC isKindOfClass:[UIAlertController class]]) {
+                              UIAlertController *ac = (UIAlertController *)topVC;
+                              for (UIAlertAction *act in ac.actions) {
+                                  if ([act.title localizedCaseInsensitiveContainsString:@"layout"]) {
+                                      [ac dismissViewControllerAnimated:NO completion:^{
+                                          void (^handler)(UIAlertAction *) = [act valueForKey:@"handler"];
+                                          if (handler) handler(act);
+                                      }];
+                                      return;
+                                  }
+                              }
+                          }
+                      });
+                      return;
+                  }
+              }
+          }
+
+          - (void)startOverlayGuard {
+              [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull timer) {
+                  [self enforceGearLockAndCenterButton];
+              }];
+          }
+          @end
+
+          __attribute__((constructor(101)))
+          static void dm_ios_ensure_env_file(void) {
+              setenv("DM_FPS_LIMIT", "30", 1);
+              dm_install_fps_limiter();
+
+              const char *home = getenv("HOME");
+              if (home && *home) {
+                  char docs_dir[1024];
+                  char env_path[1024];
+                  char txt_path[1024];
+                  snprintf(docs_dir, sizeof(docs_dir), "%s/Documents", home);
+                  mkdir(docs_dir, 0755);
+                  snprintf(env_path, sizeof(env_path), "%s/Documents/env", home);
+                  snprintf(txt_path, sizeof(txt_path), "%s/Documents/env.txt", home);
+                  struct stat st_txt, st_env;
+                  if (stat(txt_path, &st_txt) == 0 && st_txt.st_size > 0) {
+                      dm_write_file_force_30fps(txt_path, env_path);
+                  } else if (stat(env_path, &st_env) == 0 && st_env.st_size > 0) {
+                      dm_write_file_force_30fps(env_path, txt_path);
+                  } else {
+                      FILE *f = fopen(env_path, "w");
+                      if (f) {
+                          fputs(
+                              "DM_FPS_LIMIT=30\\n"
+                              "DM_NVN_TEX_MIP_SKIP=0\\n"
+                              "DM_FRAMEGEN=0\\n"
+                              "DM_OPMODE=1\\n"
+                              "DM_PRESENT_UPSCALE=off\\n"
+                              "DM_HDR=0\\n"
+                              "DM_LANG=en-GB\\n"
+                              "DM_VIEWPORT_CUSTOM=0\\n"
+                              "DM_VIEWPORT_SCALE=1.00\\n"
+                              "DM_VIEWPORT_X=0\\n"
+                              "DM_VIEWPORT_Y=0\\n"
+                              "DM_ROTATION=auto\\n"
+                              "DM_SHOW_FPS=1\\n"
+                              "DM_AUDIO_MIX=0\\n"
+                              "DM_TOUCH_HAPTICS=1\\n"
+                              "DM_TOUCH_SIZE=medium\\n"
+                              "DM_TOUCH_STICK=corner\\n"
+                              "DM_MENU_BUTTON=dim\\n"
+                              "DM_RUMBLE=1\\n"
+                              "DM_RUMBLE_GAIN=1.0\\n"
+                              "DM_RUMBLE_MIN=0\\n"
+                              "DM_PAD_PRESS_TO_JOIN=0\\n"
+                              "DM_PAD_LETTERS=0\\n"
+                              "DM_STICK_DEADZONE_L=default\\n"
+                              "DM_STICK_DEADZONE_R=default\\n"
+                              "DM_SW2=0\\n"
+                              "DM_NETWORK=off\\n"
+                              "DM_PRESENT_SNAP=0\\n"
+                              "DM_PSO_MTL4=0\\n"
+                              "DM_PSO_PREBUILD=1\\n"
+                              "DM_PSO_WARM_MAX=0\\n"
+                              "DM_NVN_ENC_THREAD=1\\n"
+                              "DM_NVN_PREFETCH=1\\n"
+                              "DM_METAL_HUD=0\\n",
+                              f
+                          );
+                          fclose(f);
+                          dm_write_file_force_30fps(env_path, txt_path);
+                      }
+                  }
+              }
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  dm_install_fps_limiter();
+                  [[DMCenterLayoutTrigger shared] startOverlayGuard];
+              });
           }
           #else
           int dm_ci_no_mtl4(void) {
               return (getenv("DM_GL_CAPTURE") != NULL || getenv("CI") != NULL) ? 1 : 0;
           }
           #endif
-          """
+          """.replace("__DM_LAYOUT_SEL__", detected_layout_sel)
 
           m_dev = re.search(r'(?:static\s+)?id<\s*MTLDevice\s*>\s+g_dev\b[^;]*;', mtl_src)
           if not m_dev:
@@ -567,7 +889,6 @@ jobs:
           clean_ipa_name = f"NarutoStorm4-v{ver}-iOS.ipa"
           clean_ipa_path = os.path.join("output", clean_ipa_name)
 
-          # แยกไฟล์ DLC (/aoc/) ที่ติดอยู่ใน .ipa เก็บไว้ด้วย พร้อมสร้าง .ipa แบบคลีน
           aoc_from_ipa = {}
           with zipfile.ZipFile(best_ipa, "r") as zin, zipfile.ZipFile(clean_ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
               for info in zin.infolist():
@@ -597,7 +918,6 @@ jobs:
           _, best_romfs = romfs_candidates[0]
           shutil.move(best_romfs, "output/RomFS.img")
 
-          # ค้นหาโฟลเดอร์ aoc บนดิสก์ (รวมถึงใน ./input/game ที่ NX2Apple ใช้บิลด์)
           aoc_disk_files = {}
           skip_prefixes = ("./output", "./output_artifacts", "./.git", "./input/mod_extracted", "./input/mod_romfs_ready")
           for root, dirs, files in os.walk("."):
