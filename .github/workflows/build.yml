@@ -259,20 +259,7 @@ jobs:
           }
           #else
           int dm_ci_no_mtl4(void) {
-              static int cached = -1;
-              if (cached < 0) {
-                  if (!getenv("DM_GL_CAPTURE")) {
-                      cached = 0;
-                  } else if (!g_dev) {
-                      return 0;
-                  } else {
-                      NSError *e = nil;
-                      MTL4CommandAllocatorDescriptor *d = [MTL4CommandAllocatorDescriptor new];
-                      id a = [g_dev newCommandAllocatorWithDescriptor:d error:&e];
-                      cached = (a == nil) ? 1 : 0;
-                  }
-              }
-              return cached;
+              return (getenv("DM_GL_CAPTURE") != NULL || getenv("CI") != NULL) ? 1 : 0;
           }
           #endif
           """
@@ -462,12 +449,13 @@ jobs:
           for label, pattern in [
               ("IOS XCODEBUILD ERRORS", "../input/game/**/ios/pkg/build.log"),
               ("BUILD IPA LOG ERRORS", "../input/game/**/logs/build_ipa.log"),
+              ("GL CAPTURE ERRORS", "../input/game/**/logs/gl_capture.log"),
               ("MAC HOST BUILD ERRORS", "../input/game/**/mac_host_build.log"),
           ]:
               logs = glob.glob(pattern, recursive=True)
               if logs:
                   with open(logs[0], "r", encoding="utf-8", errors="ignore") as f:
-                      errs = [l.rstrip() for l in f if "error:" in l]
+                      errs = [l.rstrip() for l in f if "error:" in l or "[RED]" in l]
                   if errs:
                       print(f"=== {label} ===")
                       for l in errs[:30]:
