@@ -567,10 +567,17 @@ jobs:
           clean_ipa_name = f"NarutoStorm4-v{ver}-iOS.ipa"
           clean_ipa_path = os.path.join("output", clean_ipa_name)
 
+          # แยกไฟล์ DLC (/aoc/) ที่ติดอยู่ใน .ipa เก็บไว้ด้วย พร้อมสร้าง .ipa แบบคลีน
+          aoc_from_ipa = {}
           with zipfile.ZipFile(best_ipa, "r") as zin, zipfile.ZipFile(clean_ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
               for info in zin.infolist():
                   low = info.filename.lower()
                   if low.endswith("/romfs.img") or "/aoc/" in low:
+                      if "/aoc/" in low and not info.is_dir():
+                          idx = low.find("/aoc/")
+                          sub = info.filename[idx + 5:]
+                          if sub and not os.path.basename(sub).startswith("."):
+                              aoc_from_ipa[f"aoc/{sub}"] = zin.read(info.filename)
                       continue
                   zout.writestr(info, zin.read(info.filename))
           shutil.copy2(clean_ipa_path, os.path.join("output_artifacts/ipa", clean_ipa_name))
@@ -590,24 +597,39 @@ jobs:
           _, best_romfs = romfs_candidates[0]
           shutil.move(best_romfs, "output/RomFS.img")
 
-          aoc_imgs = []
-          for root, _, files in os.walk("."):
-              if root.startswith("./output") or root.startswith("./input"):
+          # ค้นหาโฟลเดอร์ aoc บนดิสก์ (รวมถึงใน ./input/game ที่ NX2Apple ใช้บิลด์)
+          aoc_disk_files = {}
+          skip_prefixes = ("./output", "./output_artifacts", "./.git", "./input/mod_extracted", "./input/mod_romfs_ready")
+          for root, dirs, files in os.walk("."):
+              if any(root == p or root.startswith(p + "/") for p in skip_prefixes):
+                  dirs[:] = []
                   continue
               if os.path.basename(root).lower() == "aoc":
-                  for fn in sorted(files):
-                      if fn.lower().endswith(".img"):
-                          aoc_imgs.append((os.path.join(root, fn), fn))
+                  for sub_root, _, sub_files in os.walk(root):
+                      for fn in sorted(sub_files):
+                          if fn.startswith("."):
+                              continue
+                          fp = os.path.join(sub_root, fn)
+                          rel = os.path.relpath(fp, root).replace("\\", "/")
+                          arcname = f"aoc/{rel}"
+                          if arcname not in aoc_disk_files:
+                              aoc_disk_files[arcname] = fp
 
-          if aoc_imgs:
+          if aoc_disk_files or aoc_from_ipa:
               dlc_zip_path = "output/aoc.zip"
               with zipfile.ZipFile(dlc_zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                  seen = set()
-                  for fp, fn in aoc_imgs:
-                      if fn not in seen:
-                          zf.write(fp, arcname=f"aoc/{fn}")
-                          seen.add(fn)
+                  written = set()
+                  for arcname in sorted(aoc_disk_files.keys()):
+                      zf.write(aoc_disk_files[arcname], arcname=arcname)
+                      written.add(arcname)
+                  for arcname in sorted(aoc_from_ipa.keys()):
+                      if arcname not in written:
+                          zf.writestr(arcname, aoc_from_ipa[arcname])
+                          written.add(arcname)
+              print(f"Packed {len(written)} DLC file(s) into {dlc_zip_path}: {sorted(written)}")
               shutil.copy2(dlc_zip_path, f"output_artifacts/dlc/NarutoStorm4-v{ver}-Separate-DLC-aoc.zip")
+          else:
+              print("WARNING: ไม่พบไฟล์ในโฟลเดอร์ aoc ทั้งบนดิสก์และภายในไฟล์ .ipa")
 
           shutil.rmtree("input", ignore_errors=True)
           shutil.rmtree("nx2apple", ignore_errors=True)
@@ -726,8 +748,13 @@ jobs:
           find output -type f -size -1900M -exec cp {} release_assets/ \;
 
           if [ -n "$(ls -A release_assets 2>/dev/null)" ]; then
-            gh release create "$TAG" release_assets/* \
-              -R "${{ github.repository }}" \
-              --title "Naruto Storm 4 v${APP_VERSION} Complete-Build (Build #${{ github.run_number }})" \
-              --notes-file release_notes.txt
+            if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release upload "$TAG" release_assets/* -R "${{ github.repository }}" --clobber
+              gh release edit "$TAG" -R "${{ github.repository }}" --notes-file release_notes.txt
+            else
+              gh release create "$TAG" release_assets/* \
+                -R "${{ github.repository }}" \
+                --title "Naruto Storm 4 v${APP_VERSION} Complete-Build (Build #${{ github.run_number }})" \
+                --notes-file release_notes.txt
+            fi
           fi
