@@ -21,8 +21,8 @@ permissions:
 
 jobs:
   build-primary:
-    name: Build on Primary Runner (macos-14)
-    runs-on: macos-14
+    name: Build on Primary Runner (macos-15)
+    runs-on: macos-15
     timeout-minutes: 90
     env:
       FOLDER_URL: ${{ inputs.folder_url }}
@@ -674,10 +674,10 @@ jobs:
           fi
 
   build-fallback:
-    name: Fallback Build on Secondary Runner (macos-15)
+    name: Fallback Build on Secondary Runner (macos-latest)
     needs: build-primary
     if: ${{ failure() }}
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 90
     env:
       FOLDER_URL: ${{ inputs.folder_url }}
@@ -1294,7 +1294,7 @@ jobs:
       - name: Upload Artifact 1 - iOS App (.ipa)
         uses: actions/upload-artifact@v4
         with:
-          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-1-iOS-IPA-Fallback
+          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-1-iOS-IPA
           path: output_artifacts/ipa/*.ipa
           compression-level: 0
           if-no-files-found: error
@@ -1303,7 +1303,7 @@ jobs:
         if: ${{ hashFiles('output_artifacts/dlc/*.zip') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-2-Separate-DLC-Fallback
+          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-2-Separate-DLC
           path: output_artifacts/dlc/*.zip
           compression-level: 0
 
@@ -1311,13 +1311,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="build-v${APP_VERSION}-${{ github.run_number }}-fb"
+          TAG="build-v${APP_VERSION}-${{ github.run_number }}"
           mkdir -p release_assets
           find output -type f -size -1900M -exec cp {} release_assets/ \;
 
           if [ -n "$(ls -A release_assets 2>/dev/null)" ]; then
             gh release create "$TAG" release_assets/* \
               -R "${{ github.repository }}" \
-              --title "Naruto Storm 4 v${APP_VERSION} Complete-Build-Fallback (Build #${{ github.run_number }})" \
+              --title "Naruto Storm 4 v${APP_VERSION} Complete-Build (Build #${{ github.run_number }})" \
               --notes-file release_notes.txt
           fi
