@@ -145,7 +145,7 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install lz4 capstone fonttools zbic nsz "backports.zstd; python_version < '3.14'"
 
-      - name: Patch Xcode SDK compatibility and default env
+      - name: Patch Xcode SDK compatibility, GL capture timeout, and default env
         run: |
           python3 - << 'EOF'
           import os, re
@@ -377,6 +377,83 @@ jobs:
                       raise SystemExit(f"Brace delta mismatch after GPU-wait patch in {fp}")
                   with open(fp, "w", encoding="utf-8") as f:
                       f.write(txt)
+
+          # Extend GL shader capture timeout (120s -> 480s) for CI runner
+          patched_timeout_files = 0
+          capture_files = []
+          for dirpath, _, filenames in os.walk("nx2apple/engine"):
+              for fn in sorted(filenames):
+                  if not fn.endswith((".py", ".json", ".toml", ".yaml", ".yml")):
+                      continue
+                  fp = os.path.join(dirpath, fn)
+                  with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                      orig = f.read()
+                  if not any(k in orig for k in ("gl_capture", "DM_GL_CAPTURE", "captured only", "booting the game", "01003F800CF5C000")):
+                      continue
+                  is_cap_script = any(k in orig for k in ("captured only", "booting the game", "DM_GL_CAPTURE"))
+                  if is_cap_script:
+                      capture_files.append(fp)
+
+                  txt = orig
+                  txt = re.sub(
+                      r'(\b[a-zA-Z0-9_]*(?:timeout|deadline|max_wait|max_sec|wait_sec|wait_s|wall_s|budget|cap_sec|boot_sec|time_limit|sec_limit|capture_s|run_s)[a-zA-Z0-9_]*(?:\s*:\s*[a-zA-Z0-9_.\[\]]+)?\s*[:=]\s*)(\d+(?:\.\d+)?)\b',
+                      lambda m: m.group(1) + ("480" if 30 <= float(m.group(2)) <= 300 else m.group(2)),
+                      txt,
+                      flags=re.IGNORECASE
+                  )
+                  txt = re.sub(
+                      r'(["\'][a-zA-Z0-9_]*(?:timeout|max_wait|max_sec|wait_s|wall_s|seconds|duration)[a-zA-Z0-9_]*["\']\s*:\s*)(\d+(?:\.\d+)?)\b',
+                      lambda m: m.group(1) + ("480" if 30 <= float(m.group(2)) <= 300 else m.group(2)),
+                      txt,
+                      flags=re.IGNORECASE
+                  )
+                  if is_cap_script:
+                      txt = re.sub(
+                          r'(time\.(?:monotonic|time)\(\)\s*\+\s*)(\d+(?:\.\d+)?)\b',
+                          lambda m: m.group(1) + ("480" if 60 <= float(m.group(2)) <= 300 else m.group(2)),
+                          txt
+                      )
+                      txt = re.sub(
+                          r'(\b(?:elapsed|wall|dur|dt|age|secs|seconds)\s*(?:>=|>)\s*)(\d+(?:\.\d+)?)\b',
+                          lambda m: m.group(1) + ("480" if 60 <= float(m.group(2)) <= 300 else m.group(2)),
+                          txt
+                      )
+                      txt = re.sub(
+                          r'(\bseconds\s*=\s*)(\d+(?:\.\d+)?)\b',
+                          lambda m: m.group(1) + ("480" if 60 <= float(m.group(2)) <= 300 else m.group(2)),
+                          txt
+                      )
+
+                  if txt != orig:
+                      patched_timeout_files += 1
+                      print(f"Extended GL capture timeout in: {fp}")
+                      for a, b in zip(orig.splitlines(), txt.splitlines()):
+                          if a != b:
+                              print(f"  - {a.strip()}\n  + {b.strip()}")
+                      with open(fp, "w", encoding="utf-8") as f:
+                          f.write(txt)
+
+          if patched_timeout_files == 0:
+              for fp in capture_files:
+                  with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                      lines = f.readlines()
+                  new_lines = list(lines)
+                  term_idxs = [i for i, l in enumerate(lines) if "terminate(" in l or "SIGTERM" in l or "captured only" in l or "booting the game" in l]
+                  changed = False
+                  for i, l in enumerate(lines):
+                      if any(abs(i - ti) <= 60 for ti in term_idxs) and re.search(r'(?<![0-9.])120(?:\.0)?(?![0-9.])', l):
+                          low = l.lower()
+                          if not any(skip in low for skip in ("fps", "hz", "port", "width", "height")):
+                              nl = re.sub(r'(?<![0-9.])120(?:\.0)?(?![0-9.])', '480', l)
+                              if nl != l:
+                                  print(f"Fallback timeout patch in {fp}:{i+1}: {l.strip()} -> {nl.strip()}")
+                                  new_lines[i] = nl
+                                  changed = True
+                  if changed:
+                      patched_timeout_files += 1
+                      with open(fp, "w", encoding="utf-8") as f:
+                          f.writelines(new_lines)
+          print(f"Total files patched for GL capture timeout: {patched_timeout_files}")
           EOF
 
       - name: Build IPA, RomFS.img, and Separate DLC (with optional mod.zip)
