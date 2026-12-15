@@ -1,0 +1,1323 @@
+name: Build NARUTO STORM 4 FULL (v1.1.0 + Separate DLC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      folder_url:
+        description: 'ลิงก์โฟลเดอร์ Google Drive ต้นทาง (Base NSP, Update v1.1.0, DLC, prod.keys, title.keys และ mod.zip ถ้ามี)'
+        required: true
+        type: string
+      gdrive_token:
+        description: 'Google Developers Access Token (คัดลอกเฉพาะรหัส ya29... เท่านั้น)'
+        required: true
+        type: string
+
+concurrency:
+  group: build-naruto-storm4-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-primary:
+    name: Build on Primary Runner (macos-14)
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      FOLDER_URL: ${{ inputs.folder_url }}
+      GDRIVE_TOKEN: ${{ inputs.gdrive_token }}
+    steps:
+      - name: Check disk space and select newest Xcode
+        run: |
+          df -h
+          NEWEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$NEWEST_XCODE" ]; then
+            sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer" || true
+          fi
+          xcodebuild -version || true
+
+      - name: Clone NX2Apple (with retry)
+        env:
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          rm -rf nx2apple
+          for attempt in 1 2 3; do
+            if git clone --depth 1 https://github.com/LNPANDY/NX2Apple.git nx2apple; then
+              break
+            fi
+            echo "Clone attempt $attempt failed, retrying in 10s..."
+            rm -rf nx2apple
+            sleep 10
+          done
+          [ -d nx2apple ] || exit 1
+
+      - name: Download game files, keys, and optional mod.zip from Google Drive
+        run: |
+          python3 - << 'EOF'
+          import json, os, re, time, urllib.error, urllib.request, urllib.parse
+
+          url = os.environ.get("FOLDER_URL", "").strip()
+          raw_token = os.environ.get("GDRIVE_TOKEN", "").strip()
+          mt = re.search(r'(ya29\.[A-Za-z0-9._-]+)', raw_token)
+          token = mt.group(1) if mt else raw_token.strip(' "\',')
+          if not token:
+              raise SystemExit("ไม่พบ Access Token สำหรับ Google Drive")
+          os.makedirs("input/game", exist_ok=True)
+
+          m = (
+              re.search(r'/folders/([a-zA-Z0-9_-]+)', url)
+              or re.search(r'/d/([a-zA-Z0-9_-]+)', url)
+              or re.search(r'[?&]id=([a-zA-Z0-9_-]+)', url)
+          )
+          if not m:
+              raise SystemExit("ไม่พบ Folder ID ในลิงก์ Google Drive")
+          folder_id = m.group(1)
+
+          all_files = []
+          page_token = None
+          q = urllib.parse.quote(f"'{folder_id}' in parents and trashed = false")
+          while True:
+              api_url = f"https://www.googleapis.com/drive/v3/files?q={q}&fields=nextPageToken,files(id,name,size,mimeType)&pageSize=100"
+              if page_token:
+                  api_url += f"&pageToken={urllib.parse.quote(page_token)}"
+              req = urllib.request.Request(api_url, headers={"Authorization": f"Bearer {token}"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = json.loads(resp.read().decode())
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f"เชื่อมต่อ Google Drive ไม่สำเร็จ (HTTP {e.code}) — ตรวจสอบว่า Access Token ยังไม่หมดอายุ")
+              all_files.extend(
+                  f for f in data.get("files", [])
+                  if f.get("mimeType") != "application/vnd.google-apps.folder"
+              )
+              page_token = data.get("nextPageToken")
+              if not page_token:
+                  break
+
+          if not all_files:
+              raise SystemExit("ไม่พบไฟล์ในโฟลเดอร์ หรือ Access Token หมดอายุแล้ว")
+
+          for f in all_files:
+              fid, fname = f["id"], f["name"]
+              if fname.lower().endswith(".zip") and "mod" in fname.lower():
+                  out_path = os.path.join("input", "mod.zip")
+              else:
+                  out_path = os.path.join("input/game", fname)
+              print(f"Downloading: {fname} ({f.get('size', '?')} bytes) -> {out_path}")
+              dl_url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media"
+              for attempt in range(1, 4):
+                  try:
+                      dl_req = urllib.request.Request(dl_url, headers={"Authorization": f"Bearer {token}"})
+                      with urllib.request.urlopen(dl_req, timeout=120) as dl_resp, open(out_path, "wb") as out_f:
+                          while True:
+                              chunk = dl_resp.read(1024 * 1024 * 8)
+                              if not chunk:
+                                  break
+                              out_f.write(chunk)
+                      break
+                  except Exception as e:
+                      if attempt == 3:
+                          raise SystemExit(f"ดาวน์โหลด {fname} ไม่สำเร็จหลังลอง 3 ครั้ง: {e}")
+                      print(f"Retry {attempt}/3 for {fname}: {e}")
+                      time.sleep(5)
+          EOF
+          ls -lh input/ input/game/
+
+      - name: Detect game version for app version
+        run: |
+          RAW_VER=$(find input/game -type f \( -iname "*.nsp" -o -iname "*.xci" \) | grep -oiE 'v[0-9]+' | sed 's/^[vV]//' | sort -nr | head -n 1 || true)
+          if [ "$RAW_VER" = "65536" ]; then
+            APP_VERSION="1.1.0"
+          elif [ -z "$RAW_VER" ] || [ "$RAW_VER" = "0" ]; then
+            APP_VERSION="1.0.0"
+          else
+            APP_VERSION="1.0.$RAW_VER"
+          fi
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Setup NX2Apple engine and build tools
+        run: |
+          cd nx2apple
+          python3 tools/engine.py sync
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen zstd spirv-cross glslang
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install lz4 capstone fonttools zbic nsz "backports.zstd; python_version < '3.14'"
+
+      - name: Patch Xcode SDK compatibility and default env
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          root = "nx2apple/engine/dm"
+
+          # 1. Xcode SDK compatibility patch (prevents build failure on newer Xcode)
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  if not fn.endswith((".m", ".mm", ".h", ".inc")):
+                      continue
+                  fpath = os.path.join(dirpath, fn)
+                  with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                      orig = f.read()
+
+                  txt = re.sub(
+                      r'\b[a-zA-Z_][a-zA-Z0-9_]*\.outputResolutionMotionVectorsEnabled\s*=\s*[^;{}]+;',
+                      '(void)0;',
+                      orig
+                  )
+                  txt = re.sub(
+                      r'\b[a-zA-Z_][a-zA-Z0-9_]*\.reactiveMaskTextureUsage\b',
+                      '((MTLTextureUsage)0)',
+                      txt
+                  )
+                  txt = re.sub(
+                      r'\b[a-zA-Z_][a-zA-Z0-9_]*\.(?:colorContentOffset|depthContentOffset|motionContentOffset|reactiveMaskContentOffset|outputOffset)[XY]\s*=\s*[^;{}]+;',
+                      '(void)0;',
+                      txt
+                  )
+                  if "deviceMotionBody" in txt:
+                      txt = re.sub(
+                          r'(?:\b[a-zA-Z_][a-zA-Z0-9_]*(?:->|\.))+(?:deviceMotionBody)\s*=\s*[^;{}]+;',
+                          '(void)0;',
+                          txt
+                      )
+                      txt = re.sub(
+                          r'\[\s*[^;\[\]]+\s+setDeviceMotionBody\s*:[^;\[\]]+\]\s*;',
+                          '(void)0;',
+                          txt
+                      )
+
+                  if txt != orig:
+                      if (orig.count("{") - orig.count("}")) != (txt.count("{") - txt.count("}")):
+                          raise SystemExit(f"Brace delta mismatch after SDK patch in {fpath}")
+                      with open(fpath, "w", encoding="utf-8") as f:
+                          f.write(txt)
+
+          # 2. Auto-create standard Documents/env on first iOS launch (keeps 3-line layout button enabled) + CI Metal 4 guard
+          mtl_path = "nx2apple/engine/dm/gfx/nvn/nvn_mtl.m"
+          with open(mtl_path, "r", encoding="utf-8", errors="ignore") as f:
+              orig_mtl = f.read()
+
+          mtl_src = orig_mtl
+
+          helper_code = """
+          #include <sys/stat.h>
+          #if TARGET_OS_IPHONE
+          #define dm_ci_no_mtl4() (0)
+          __attribute__((constructor))
+          static void dm_ios_ensure_env_file(void) {
+              const char *home = getenv("HOME");
+              if (!home || !*home) return;
+              char docs_dir[1024];
+              char env_path[1024];
+              snprintf(docs_dir, sizeof(docs_dir), "%s/Documents", home);
+              mkdir(docs_dir, 0755);
+              snprintf(env_path, sizeof(env_path), "%s/Documents/env", home);
+              struct stat st;
+              if (stat(env_path, &st) == 0 && st.st_size > 0) {
+                  return;
+              }
+              FILE *f = fopen(env_path, "w");
+              if (!f) return;
+              fputs(
+                  "DM_FPS_LIMIT=0\\n"
+                  "DM_NVN_TEX_MIP_SKIP=0\\n"
+                  "DM_FRAMEGEN=0\\n"
+                  "DM_OPMODE=1\\n"
+                  "DM_PRESENT_UPSCALE=off\\n"
+                  "DM_HDR=0\\n"
+                  "DM_LANG=en-GB\\n"
+                  "DM_VIEWPORT_CUSTOM=0\\n"
+                  "DM_VIEWPORT_SCALE=1.00\\n"
+                  "DM_VIEWPORT_X=0\\n"
+                  "DM_VIEWPORT_Y=0\\n"
+                  "DM_ROTATION=auto\\n"
+                  "DM_SHOW_FPS=1\\n"
+                  "DM_AUDIO_MIX=0\\n"
+                  "DM_TOUCH_HAPTICS=1\\n"
+                  "DM_TOUCH_SIZE=medium\\n"
+                  "DM_TOUCH_STICK=corner\\n"
+                  "DM_MENU_BUTTON=dim\\n"
+                  "DM_RUMBLE=1\\n"
+                  "DM_RUMBLE_GAIN=1.0\\n"
+                  "DM_RUMBLE_MIN=0\\n"
+                  "DM_PAD_PRESS_TO_JOIN=0\\n"
+                  "DM_PAD_LETTERS=0\\n"
+                  "DM_STICK_DEADZONE_L=default\\n"
+                  "DM_STICK_DEADZONE_R=default\\n"
+                  "DM_SW2=0\\n"
+                  "DM_NETWORK=off\\n"
+                  "DM_PRESENT_SNAP=0\\n"
+                  "DM_PSO_MTL4=0\\n"
+                  "DM_PSO_PREBUILD=1\\n"
+                  "DM_PSO_WARM_MAX=0\\n"
+                  "DM_NVN_ENC_THREAD=1\\n"
+                  "DM_NVN_PREFETCH=1\\n"
+                  "DM_METAL_HUD=0\\n",
+                  f
+              );
+              fclose(f);
+          }
+          #else
+          int dm_ci_no_mtl4(void) {
+              static int cached = -1;
+              if (cached < 0) {
+                  if (!getenv("DM_GL_CAPTURE")) {
+                      cached = 0;
+                  } else if (!g_dev) {
+                      return 0;
+                  } else {
+                      NSError *e = nil;
+                      MTL4CommandAllocatorDescriptor *d = [MTL4CommandAllocatorDescriptor new];
+                      id a = [g_dev newCommandAllocatorWithDescriptor:d error:&e];
+                      cached = (a == nil) ? 1 : 0;
+                  }
+              }
+              return cached;
+          }
+          #endif
+          """
+
+          m_dev = re.search(r'(?:static\s+)?id<\s*MTLDevice\s*>\s+g_dev\b[^;]*;', mtl_src)
+          if not m_dev:
+              raise SystemExit("ไม่พบการประกาศ g_dev ใน nvn_mtl.m")
+          mtl_src = mtl_src[:m_dev.end()] + "\n" + helper_code + "\n" + mtl_src[m_dev.end():]
+
+          keywords = (
+              "MTL4", "Metal 4", "CommandAllocator", "ArgumentTable",
+              "ResidencySet", "CounterHeap", "newCommandAllocator",
+              "newMTL4", "g_alloc4", "g_q4", "g_cb4", "g_at4", "g_comp4"
+          )
+
+          out = []
+          i = 0
+          n = len(mtl_src)
+          while i < n:
+              idx = mtl_src.find("MDIE(", i)
+              if idx < 0:
+                  out.append(mtl_src[i:])
+                  break
+              line_start = mtl_src.rfind("\n", 0, idx) + 1
+              line_prefix = mtl_src[line_start:idx]
+              prev_ch = mtl_src[idx - 1] if idx > 0 else " "
+              if prev_ch.isalnum() or prev_ch == "_" or "#define" in line_prefix:
+                  out.append(mtl_src[i:idx + 5])
+                  i = idx + 5
+                  continue
+
+              depth = 0
+              j = idx + 4
+              in_str = False
+              esc = False
+              while j < n:
+                  ch = mtl_src[j]
+                  if in_str:
+                      if esc:
+                          esc = False
+                      elif ch == "\\":
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                  else:
+                      if ch == '"':
+                          in_str = True
+                      elif ch == "(":
+                          depth += 1
+                      elif ch == ")":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                  j += 1
+
+              call_expr = mtl_src[idx:j + 1]
+              ctx_before = mtl_src[max(line_start, idx - 180):idx]
+              prev_nonws = mtl_src[:idx].rstrip()
+              last_ch = prev_nonws[-1] if prev_nonws else ""
+              next_nonws = mtl_src[j + 1:].lstrip()
+              next_ch = next_nonws[0] if next_nonws else ""
+
+              if last_ch in (")", "{", ";") and next_ch == ";" and any(k in call_expr or k in ctx_before for k in keywords):
+                  out.append(mtl_src[i:idx])
+                  out.append("do { if (!dm_ci_no_mtl4()) { " + call_expr + "; } } while (0)")
+                  i = j + 1
+              else:
+                  out.append(mtl_src[i:j + 1])
+                  i = j + 1
+
+          mtl_src = "".join(out)
+
+          m_wait = re.search(
+              r'static\s+int\s+mtl_wait_at\s*\(\s*uint64_t\s+fence\s*,\s*uint64_t\s+timeout_ns\s*,\s*int\s+site\s*\)\s*\{',
+              mtl_src
+          )
+          if not m_wait:
+              raise SystemExit("ไม่พบฟังก์ชัน mtl_wait_at ใน nvn_mtl.m")
+
+          mtl_src = mtl_src[:m_wait.end()] + "\n    if (dm_ci_no_mtl4()) { if (g_done < fence) g_done = fence; return 0; }" + mtl_src[m_wait.end():]
+          if (orig_mtl.count("{") - orig_mtl.count("}")) != (mtl_src.count("{") - mtl_src.count("}")):
+              raise SystemExit("Brace delta mismatch after nvn_mtl.m patch")
+
+          with open(mtl_path, "w", encoding="utf-8") as f:
+              f.write(mtl_src)
+
+          # 3. Bypass GPU upload/drain waits on macOS CI runner during shader capture
+          wait_fn_re = re.compile(
+              r'(?:^|\n)[ \t]*(?:static\s+)?(?:inline\s+)?'
+              r'(void|int|BOOL|bool|uint64_t|int64_t|uint32_t|int32_t)\s+'
+              r'(up_wait[a-zA-Z0-9_]*|tex_zero_fill|mtl_drain|mtl_suspend_drain|mtl_finish_gpu|mtl_wait_idle|mtl_wait_all)\s*'
+              r'\([^;{}]*\)\s*\{'
+          )
+          for dirpath, _, filenames in os.walk("nx2apple/engine/dm/gfx/nvn"):
+              for fn in sorted(filenames):
+                  if not fn.endswith((".m", ".mm", ".c", ".h", ".inc")):
+                      continue
+                  fp = os.path.join(dirpath, fn)
+                  with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                      orig = f.read()
+                  matches = list(wait_fn_re.finditer(orig))
+                  if not matches:
+                      continue
+                  txt = orig
+                  for m in reversed(matches):
+                      ret_type = m.group(1)
+                      if ret_type == "void":
+                          ret_stmt = "return;"
+                      else:
+                          m_ret = re.search(r'\breturn\s+([^;]+);', orig[m.end():m.end() + 300])
+                          ret_stmt = f"return {m_ret.group(1).strip() if m_ret else '0'};"
+                      txt = txt[:m.end()] + f"\n    if (dm_ci_no_mtl4()) {ret_stmt}" + txt[m.end():]
+                  if fp != mtl_path and fn.endswith((".m", ".mm", ".c")) and "dm_ci_no_mtl4" not in orig:
+                      txt = "#if TARGET_OS_IPHONE\n#define dm_ci_no_mtl4() (0)\n#else\nextern int dm_ci_no_mtl4(void);\n#endif\n" + txt
+                  if (orig.count("{") - orig.count("}")) != (txt.count("{") - txt.count("}")):
+                      raise SystemExit(f"Brace delta mismatch after GPU-wait patch in {fp}")
+                  with open(fp, "w", encoding="utf-8") as f:
+                      f.write(txt)
+          EOF
+
+      - name: Build IPA, RomFS.img, and Separate DLC (with optional mod.zip)
+        run: |
+          KEYS_FILE=$(find input/game -type f -iname "prod.keys" | head -n 1)
+          if [ -z "$KEYS_FILE" ]; then
+            echo "ไม่พบไฟล์ prod.keys"
+            exit 1
+          fi
+
+          if [ -f "input/mod.zip" ]; then
+            python3 - << 'EOF'
+          import os, shutil, zipfile
+          os.makedirs("input/mod_extracted", exist_ok=True)
+          with zipfile.ZipFile("input/mod.zip", "r") as zf:
+              zf.extractall("input/mod_extracted")
+          mod_romfs = None
+          for root, dirs, _ in os.walk("input/mod_extracted"):
+              for d in dirs:
+                  if d.lower() == "romfs":
+                      mod_romfs = os.path.join(root, d)
+                      break
+              if mod_romfs:
+                  break
+          if not mod_romfs:
+              raise SystemExit("พบไฟล์ mod.zip แต่ไม่พบโฟลเดอร์ romfs อยู่ด้านใน")
+          os.makedirs("input/mod_romfs_ready", exist_ok=True)
+          shutil.copytree(mod_romfs, "input/mod_romfs_ready", dirs_exist_ok=True)
+          print(f"Prepared mod RomFS overlay from: {mod_romfs}")
+          EOF
+          fi
+
+          cd nx2apple
+
+          set +e
+          if [ -d "../input/mod_romfs_ready" ]; then
+            .venv/bin/python - << 'EOF' "../input/game" -k "../$KEYS_FILE" --allow-other-metal
+          import os, runpy, shutil, subprocess, sys
+          mod_src = os.path.abspath("../input/mod_romfs_ready")
+          merged_targets = set()
+          def overlay_if_romfs(cmd_args):
+              if not isinstance(cmd_args, (list, tuple)):
+                  return
+              str_args = [str(a) for a in cmd_args]
+              if any("romfs.img" in a.lower() for a in str_args):
+                  for a in str_args:
+                      if os.path.isdir(a) and os.path.basename(a.rstrip("/\\")).lower() == "romfs":
+                          abs_dir = os.path.abspath(a)
+                          if abs_dir not in merged_targets:
+                              shutil.copytree(mod_src, abs_dir, dirs_exist_ok=True)
+                              merged_targets.add(abs_dir)
+          orig_popen = subprocess.Popen
+          class ModMergePopen(orig_popen):
+              def __init__(self, args, *pargs, **kwargs):
+                  overlay_if_romfs(args)
+                  super().__init__(args, *pargs, **kwargs)
+          subprocess.Popen = ModMergePopen
+          sys.argv = ["engine/scripts/build_ipa_from_nsp.py"] + sys.argv[1:]
+          runpy.run_path("engine/scripts/build_ipa_from_nsp.py", run_name="__main__")
+          EOF
+          else
+            .venv/bin/python engine/scripts/build_ipa_from_nsp.py "../input/game" -k "../$KEYS_FILE" --allow-other-metal
+          fi
+          BUILD_EXIT=$?
+          set -e
+
+          if [ "$BUILD_EXIT" -ne 0 ]; then
+            python3 - << 'EOF'
+          import glob
+          for label, pattern in [
+              ("IOS XCODEBUILD ERRORS", "../input/game/**/ios/pkg/build.log"),
+              ("BUILD IPA LOG ERRORS", "../input/game/**/logs/build_ipa.log"),
+              ("MAC HOST BUILD ERRORS", "../input/game/**/mac_host_build.log"),
+          ]:
+              logs = glob.glob(pattern, recursive=True)
+              if logs:
+                  with open(logs[0], "r", encoding="utf-8", errors="ignore") as f:
+                      errs = [l.rstrip() for l in f if "error:" in l]
+                  if errs:
+                      print(f"=== {label} ===")
+                      for l in errs[:30]:
+                          print(l)
+          EOF
+            exit "$BUILD_EXIT"
+          fi
+
+      - name: Strictly separate IPA, RomFS.img, and Separate DLC (aoc.zip)
+        run: |
+          python3 - << 'EOF'
+          import os, shutil, zipfile
+
+          ver = os.environ.get("APP_VERSION", "1.1.0")
+          os.makedirs("output", exist_ok=True)
+          os.makedirs("output_artifacts/ipa", exist_ok=True)
+          os.makedirs("output_artifacts/dlc", exist_ok=True)
+
+          # 1. Standalone IPA (strip any embedded RomFS.img or aoc/*.img)
+          ipa_candidates = []
+          for root, _, files in os.walk("."):
+              if root.startswith("./output"):
+                  continue
+              for fn in files:
+                  if fn.lower().endswith(".ipa") and fn != "DmProbe.ipa":
+                      fp = os.path.join(root, fn)
+                      ipa_candidates.append((os.path.getsize(fp), fp))
+          ipa_candidates.sort(reverse=True)
+          if not ipa_candidates:
+              raise SystemExit("ไม่พบไฟล์ .ipa ที่บิวเสร็จแล้ว")
+
+          _, best_ipa = ipa_candidates[0]
+          clean_ipa_name = f"NarutoStorm4-v{ver}-iOS.ipa"
+          clean_ipa_path = os.path.join("output", clean_ipa_name)
+
+          with zipfile.ZipFile(best_ipa, "r") as zin, zipfile.ZipFile(clean_ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  low = info.filename.lower()
+                  if low.endswith("/romfs.img") or "/aoc/" in low:
+                      continue
+                  zout.writestr(info, zin.read(info.filename))
+          shutil.copy2(clean_ipa_path, os.path.join("output_artifacts/ipa", clean_ipa_name))
+
+          # 2. Standalone RomFS.img
+          romfs_candidates = []
+          for root, _, files in os.walk("."):
+              if root.startswith("./output"):
+                  continue
+              for fn in files:
+                  if fn.lower() == "romfs.img":
+                      fp = os.path.join(root, fn)
+                      romfs_candidates.append((os.path.getsize(fp), fp))
+          romfs_candidates.sort(reverse=True)
+          if not romfs_candidates:
+              raise SystemExit("ไม่พบไฟล์ RomFS.img ที่บิวเสร็จแล้ว")
+
+          _, best_romfs = romfs_candidates[0]
+          shutil.move(best_romfs, "output/RomFS.img")
+
+          # 3. Separate DLC (aoc/*.img -> aoc.zip)
+          aoc_imgs = []
+          for root, _, files in os.walk("."):
+              if root.startswith("./output") or root.startswith("./input"):
+                  continue
+              if os.path.basename(root).lower() == "aoc":
+                  for fn in sorted(files):
+                      if fn.lower().endswith(".img"):
+                          aoc_imgs.append((os.path.join(root, fn), fn))
+
+          if aoc_imgs:
+              dlc_zip_path = "output/aoc.zip"
+              with zipfile.ZipFile(dlc_zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                  seen = set()
+                  for fp, fn in aoc_imgs:
+                      if fn not in seen:
+                          zf.write(fp, arcname=f"aoc/{fn}")
+                          seen.add(fn)
+              shutil.copy2(dlc_zip_path, f"output_artifacts/dlc/NarutoStorm4-v{ver}-Separate-DLC-aoc.zip")
+
+          shutil.rmtree("input", ignore_errors=True)
+          shutil.rmtree("nx2apple", ignore_errors=True)
+          EOF
+          ls -lh output/
+
+      - name: Upload IPA, RomFS.img, and aoc.zip to separate Gofile.io links
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess, urllib.request
+
+          out_dir = "output"
+          all_files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, f))])
+          if not all_files:
+              raise SystemExit("ไม่พบไฟล์ในโฟลเดอร์ output/ สำหรับอัปโหลด")
+
+          UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+          token = None
+          try:
+              acc_req = urllib.request.Request(
+                  "https://api.gofile.io/accounts",
+                  data=b"{}",
+                  headers={"Content-Type": "application/json", "User-Agent": UA},
+                  method="POST"
+              )
+              with urllib.request.urlopen(acc_req, timeout=20) as r:
+                  acc_data = json.loads(r.read().decode())
+              token = acc_data.get("data", {}).get("token")
+          except Exception as e:
+              print(f"Guest token fallback ({e}), using anonymous upload")
+
+          upload_endpoints = []
+          try:
+              srv_req = urllib.request.Request("https://api.gofile.io/servers", headers={"User-Agent": UA})
+              with urllib.request.urlopen(srv_req, timeout=20) as r:
+                  srv_data = json.loads(r.read().decode())
+              servers = srv_data.get("data", {}).get("servers") or srv_data.get("data", {}).get("serversAllZone") or []
+              upload_endpoints.extend([f"https://{s['name']}.gofile.io/contents/uploadfile" for s in servers[:3]])
+          except Exception:
+              pass
+          upload_endpoints.append("https://upload.gofile.io/uploadfile")
+
+          links = {}
+          for fpath in all_files:
+              fname = os.path.basename(fpath)
+              uploaded = False
+              last_err = ""
+              for ep in upload_endpoints:
+                  cmd = [
+                      "curl", "-sSL", "--connect-timeout", "30", "--max-time", "3600",
+                      "--retry", "2", "--retry-delay", "5",
+                  ]
+                  if token:
+                      cmd.extend(["-H", f"Authorization: Bearer {token}"])
+                  cmd.extend(["-F", f"file=@{fpath}"])
+                  cmd.append(ep)
+                  try:
+                      res_raw = subprocess.check_output(cmd).decode("utf-8", errors="ignore")
+                      res = json.loads(res_raw)
+                      if res.get("status") == "ok":
+                          page = res["data"].get("downloadPage")
+                          links[fname] = page
+                          uploaded = True
+                          break
+                      last_err = str(res)
+                  except Exception as e:
+                      last_err = str(e)
+              if not uploaded:
+                  raise SystemExit(f"อัปโหลด {fname} ไปยัง Gofile ไม่สำเร็จ: {last_err}")
+
+          summary_lines = ["## ลิงก์ดาวน์โหลดแยกไฟล์ (IPA / RomFS.img / Separate DLC aoc.zip)\n"]
+          release_notes = ["ลิงก์ดาวน์โหลดแยกไฟล์บน Gofile.io:"]
+          for k, v in links.items():
+              if k.lower().endswith(".ipa"):
+                  label = f"1. ไฟล์แอปติดตั้ง (`{k}`)"
+              elif k.lower() == "romfs.img":
+                  label = f"2. ไฟล์รอมเกม (`{k}`)"
+              elif k.lower() == "aoc.zip":
+                  label = f"3. ไฟล์ Separate DLC (`{k}`)"
+              else:
+                  label = f"- `{k}`"
+              summary_lines.append(f"- **{label}:** {v}")
+              release_notes.append(f"{label}: {v}")
+
+          with open("release_notes.txt", "w", encoding="utf-8") as rnf:
+              rnf.write("\n".join(release_notes) + "\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(summary_lines) + "\n")
+          EOF
+
+      - name: Upload Artifact 1 - iOS App (.ipa)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-1-iOS-IPA
+          path: output_artifacts/ipa/*.ipa
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload Artifact 2 - Separate DLC (aoc.zip)
+        if: ${{ hashFiles('output_artifacts/dlc/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-2-Separate-DLC
+          path: output_artifacts/dlc/*.zip
+          compression-level: 0
+
+      - name: Create GitHub Release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-v${APP_VERSION}-${{ github.run_number }}"
+          mkdir -p release_assets
+          find output -type f -size -1900M -exec cp {} release_assets/ \;
+
+          if [ -n "$(ls -A release_assets 2>/dev/null)" ]; then
+            gh release create "$TAG" release_assets/* \
+              -R "${{ github.repository }}" \
+              --title "Naruto Storm 4 v${APP_VERSION} Complete-Build (Build #${{ github.run_number }})" \
+              --notes-file release_notes.txt
+          fi
+
+  build-fallback:
+    name: Fallback Build on Secondary Runner (macos-15)
+    needs: build-primary
+    if: ${{ failure() }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      FOLDER_URL: ${{ inputs.folder_url }}
+      GDRIVE_TOKEN: ${{ inputs.gdrive_token }}
+    steps:
+      - name: Check disk space and select newest Xcode
+        run: |
+          df -h
+          NEWEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$NEWEST_XCODE" ]; then
+            sudo xcode-select -s "$NEWEST_XCODE/Contents/Developer" || true
+          fi
+          xcodebuild -version || true
+
+      - name: Clone NX2Apple (with retry)
+        env:
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          rm -rf nx2apple
+          for attempt in 1 2 3; do
+            if git clone --depth 1 https://github.com/LNPANDY/NX2Apple.git nx2apple; then
+              break
+            fi
+            echo "Clone attempt $attempt failed, retrying in 10s..."
+            rm -rf nx2apple
+            sleep 10
+          done
+          [ -d nx2apple ] || exit 1
+
+      - name: Download game files, keys, and optional mod.zip from Google Drive
+        run: |
+          python3 - << 'EOF'
+          import json, os, re, time, urllib.error, urllib.request, urllib.parse
+
+          url = os.environ.get("FOLDER_URL", "").strip()
+          raw_token = os.environ.get("GDRIVE_TOKEN", "").strip()
+          mt = re.search(r'(ya29\.[A-Za-z0-9._-]+)', raw_token)
+          token = mt.group(1) if mt else raw_token.strip(' "\',')
+          if not token:
+              raise SystemExit("ไม่พบ Access Token สำหรับ Google Drive")
+          os.makedirs("input/game", exist_ok=True)
+
+          m = (
+              re.search(r'/folders/([a-zA-Z0-9_-]+)', url)
+              or re.search(r'/d/([a-zA-Z0-9_-]+)', url)
+              or re.search(r'[?&]id=([a-zA-Z0-9_-]+)', url)
+          )
+          if not m:
+              raise SystemExit("ไม่พบ Folder ID ในลิงก์ Google Drive")
+          folder_id = m.group(1)
+
+          all_files = []
+          page_token = None
+          q = urllib.parse.quote(f"'{folder_id}' in parents and trashed = false")
+          while True:
+              api_url = f"https://www.googleapis.com/drive/v3/files?q={q}&fields=nextPageToken,files(id,name,size,mimeType)&pageSize=100"
+              if page_token:
+                  api_url += f"&pageToken={urllib.parse.quote(page_token)}"
+              req = urllib.request.Request(api_url, headers={"Authorization": f"Bearer {token}"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = json.loads(resp.read().decode())
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f"เชื่อมต่อ Google Drive ไม่สำเร็จ (HTTP {e.code}) — ตรวจสอบว่า Access Token ยังไม่หมดอายุ")
+              all_files.extend(
+                  f for f in data.get("files", [])
+                  if f.get("mimeType") != "application/vnd.google-apps.folder"
+              )
+              page_token = data.get("nextPageToken")
+              if not page_token:
+                  break
+
+          if not all_files:
+              raise SystemExit("ไม่พบไฟล์ในโฟลเดอร์ หรือ Access Token หมดอายุแล้ว")
+
+          for f in all_files:
+              fid, fname = f["id"], f["name"]
+              if fname.lower().endswith(".zip") and "mod" in fname.lower():
+                  out_path = os.path.join("input", "mod.zip")
+              else:
+                  out_path = os.path.join("input/game", fname)
+              print(f"Downloading: {fname} ({f.get('size', '?')} bytes) -> {out_path}")
+              dl_url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media"
+              for attempt in range(1, 4):
+                  try:
+                      dl_req = urllib.request.Request(dl_url, headers={"Authorization": f"Bearer {token}"})
+                      with urllib.request.urlopen(dl_req, timeout=120) as dl_resp, open(out_path, "wb") as out_f:
+                          while True:
+                              chunk = dl_resp.read(1024 * 1024 * 8)
+                              if not chunk:
+                                  break
+                              out_f.write(chunk)
+                      break
+                  except Exception as e:
+                      if attempt == 3:
+                          raise SystemExit(f"ดาวน์โหลด {fname} ไม่สำเร็จหลังลอง 3 ครั้ง: {e}")
+                      print(f"Retry {attempt}/3 for {fname}: {e}")
+                      time.sleep(5)
+          EOF
+          ls -lh input/ input/game/
+
+      - name: Detect game version for app version
+        run: |
+          RAW_VER=$(find input/game -type f \( -iname "*.nsp" -o -iname "*.xci" \) | grep -oiE 'v[0-9]+' | sed 's/^[vV]//' | sort -nr | head -n 1 || true)
+          if [ "$RAW_VER" = "65536" ]; then
+            APP_VERSION="1.1.0"
+          elif [ -z "$RAW_VER" ] || [ "$RAW_VER" = "0" ]; then
+            APP_VERSION="1.0.0"
+          else
+            APP_VERSION="1.0.$RAW_VER"
+          fi
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Setup NX2Apple engine and build tools
+        run: |
+          cd nx2apple
+          python3 tools/engine.py sync
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen zstd spirv-cross glslang
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install lz4 capstone fonttools zbic nsz "backports.zstd; python_version < '3.14'"
+
+      - name: Patch Xcode SDK compatibility and default env
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          root = "nx2apple/engine/dm"
+
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  if not fn.endswith((".m", ".mm", ".h", ".inc")):
+                      continue
+                  fpath = os.path.join(dirpath, fn)
+                  with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                      orig = f.read()
+
+                  txt = re.sub(
+                      r'\b[a-zA-Z_][a-zA-Z0-9_]*\.outputResolutionMotionVectorsEnabled\s*=\s*[^;{}]+;',
+                      '(void)0;',
+                      orig
+                  )
+                  txt = re.sub(
+                      r'\b[a-zA-Z_][a-zA-Z0-9_]*\.reactiveMaskTextureUsage\b',
+                      '((MTLTextureUsage)0)',
+                      txt
+                  )
+                  txt = re.sub(
+                      r'\b[a-zA-Z_][a-zA-Z0-9_]*\.(?:colorContentOffset|depthContentOffset|motionContentOffset|reactiveMaskContentOffset|outputOffset)[XY]\s*=\s*[^;{}]+;',
+                      '(void)0;',
+                      txt
+                  )
+                  if "deviceMotionBody" in txt:
+                      txt = re.sub(
+                          r'(?:\b[a-zA-Z_][a-zA-Z0-9_]*(?:->|\.))+(?:deviceMotionBody)\s*=\s*[^;{}]+;',
+                          '(void)0;',
+                          txt
+                      )
+                      txt = re.sub(
+                          r'\[\s*[^;\[\]]+\s+setDeviceMotionBody\s*:[^;\[\]]+\]\s*;',
+                          '(void)0;',
+                          txt
+                      )
+
+                  if txt != orig:
+                      if (orig.count("{") - orig.count("}")) != (txt.count("{") - txt.count("}")):
+                          raise SystemExit(f"Brace delta mismatch after SDK patch in {fpath}")
+                      with open(fpath, "w", encoding="utf-8") as f:
+                          f.write(txt)
+
+          mtl_path = "nx2apple/engine/dm/gfx/nvn/nvn_mtl.m"
+          with open(mtl_path, "r", encoding="utf-8", errors="ignore") as f:
+              orig_mtl = f.read()
+
+          mtl_src = orig_mtl
+
+          helper_code = """
+          #include <sys/stat.h>
+          #if TARGET_OS_IPHONE
+          #define dm_ci_no_mtl4() (0)
+          __attribute__((constructor))
+          static void dm_ios_ensure_env_file(void) {
+              const char *home = getenv("HOME");
+              if (!home || !*home) return;
+              char docs_dir[1024];
+              char env_path[1024];
+              snprintf(docs_dir, sizeof(docs_dir), "%s/Documents", home);
+              mkdir(docs_dir, 0755);
+              snprintf(env_path, sizeof(env_path), "%s/Documents/env", home);
+              struct stat st;
+              if (stat(env_path, &st) == 0 && st.st_size > 0) {
+                  return;
+              }
+              FILE *f = fopen(env_path, "w");
+              if (!f) return;
+              fputs(
+                  "DM_FPS_LIMIT=0\\n"
+                  "DM_NVN_TEX_MIP_SKIP=0\\n"
+                  "DM_FRAMEGEN=0\\n"
+                  "DM_OPMODE=1\\n"
+                  "DM_PRESENT_UPSCALE=off\\n"
+                  "DM_HDR=0\\n"
+                  "DM_LANG=en-GB\\n"
+                  "DM_VIEWPORT_CUSTOM=0\\n"
+                  "DM_VIEWPORT_SCALE=1.00\\n"
+                  "DM_VIEWPORT_X=0\\n"
+                  "DM_VIEWPORT_Y=0\\n"
+                  "DM_ROTATION=auto\\n"
+                  "DM_SHOW_FPS=1\\n"
+                  "DM_AUDIO_MIX=0\\n"
+                  "DM_TOUCH_HAPTICS=1\\n"
+                  "DM_TOUCH_SIZE=medium\\n"
+                  "DM_TOUCH_STICK=corner\\n"
+                  "DM_MENU_BUTTON=dim\\n"
+                  "DM_RUMBLE=1\\n"
+                  "DM_RUMBLE_GAIN=1.0\\n"
+                  "DM_RUMBLE_MIN=0\\n"
+                  "DM_PAD_PRESS_TO_JOIN=0\\n"
+                  "DM_PAD_LETTERS=0\\n"
+                  "DM_STICK_DEADZONE_L=default\\n"
+                  "DM_STICK_DEADZONE_R=default\\n"
+                  "DM_SW2=0\\n"
+                  "DM_NETWORK=off\\n"
+                  "DM_PRESENT_SNAP=0\\n"
+                  "DM_PSO_MTL4=0\\n"
+                  "DM_PSO_PREBUILD=1\\n"
+                  "DM_PSO_WARM_MAX=0\\n"
+                  "DM_NVN_ENC_THREAD=1\\n"
+                  "DM_NVN_PREFETCH=1\\n"
+                  "DM_METAL_HUD=0\\n",
+                  f
+              );
+              fclose(f);
+          }
+          #else
+          int dm_ci_no_mtl4(void) {
+              static int cached = -1;
+              if (cached < 0) {
+                  if (!getenv("DM_GL_CAPTURE")) {
+                      cached = 0;
+                  } else if (!g_dev) {
+                      return 0;
+                  } else {
+                      NSError *e = nil;
+                      MTL4CommandAllocatorDescriptor *d = [MTL4CommandAllocatorDescriptor new];
+                      id a = [g_dev newCommandAllocatorWithDescriptor:d error:&e];
+                      cached = (a == nil) ? 1 : 0;
+                  }
+              }
+              return cached;
+          }
+          #endif
+          """
+
+          m_dev = re.search(r'(?:static\s+)?id<\s*MTLDevice\s*>\s+g_dev\b[^;]*;', mtl_src)
+          if not m_dev:
+              raise SystemExit("ไม่พบการประกาศ g_dev ใน nvn_mtl.m")
+          mtl_src = mtl_src[:m_dev.end()] + "\n" + helper_code + "\n" + mtl_src[m_dev.end():]
+
+          keywords = (
+              "MTL4", "Metal 4", "CommandAllocator", "ArgumentTable",
+              "ResidencySet", "CounterHeap", "newCommandAllocator",
+              "newMTL4", "g_alloc4", "g_q4", "g_cb4", "g_at4", "g_comp4"
+          )
+
+          out = []
+          i = 0
+          n = len(mtl_src)
+          while i < n:
+              idx = mtl_src.find("MDIE(", i)
+              if idx < 0:
+                  out.append(mtl_src[i:])
+                  break
+              line_start = mtl_src.rfind("\n", 0, idx) + 1
+              line_prefix = mtl_src[line_start:idx]
+              prev_ch = mtl_src[idx - 1] if idx > 0 else " "
+              if prev_ch.isalnum() or prev_ch == "_" or "#define" in line_prefix:
+                  out.append(mtl_src[i:idx + 5])
+                  i = idx + 5
+                  continue
+
+              depth = 0
+              j = idx + 4
+              in_str = False
+              esc = False
+              while j < n:
+                  ch = mtl_src[j]
+                  if in_str:
+                      if esc:
+                          esc = False
+                      elif ch == "\\":
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                  else:
+                      if ch == '"':
+                          in_str = True
+                      elif ch == "(":
+                          depth += 1
+                      elif ch == ")":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                  j += 1
+
+              call_expr = mtl_src[idx:j + 1]
+              ctx_before = mtl_src[max(line_start, idx - 180):idx]
+              prev_nonws = mtl_src[:idx].rstrip()
+              last_ch = prev_nonws[-1] if prev_nonws else ""
+              next_nonws = mtl_src[j + 1:].lstrip()
+              next_ch = next_nonws[0] if next_nonws else ""
+
+              if last_ch in (")", "{", ";") and next_ch == ";" and any(k in call_expr or k in ctx_before for k in keywords):
+                  out.append(mtl_src[i:idx])
+                  out.append("do { if (!dm_ci_no_mtl4()) { " + call_expr + "; } } while (0)")
+                  i = j + 1
+              else:
+                  out.append(mtl_src[i:j + 1])
+                  i = j + 1
+
+          mtl_src = "".join(out)
+
+          m_wait = re.search(
+              r'static\s+int\s+mtl_wait_at\s*\(\s*uint64_t\s+fence\s*,\s*uint64_t\s+timeout_ns\s*,\s*int\s+site\s*\)\s*\{',
+              mtl_src
+          )
+          if not m_wait:
+              raise SystemExit("ไม่พบฟังก์ชัน mtl_wait_at ใน nvn_mtl.m")
+
+          mtl_src = mtl_src[:m_wait.end()] + "\n    if (dm_ci_no_mtl4()) { if (g_done < fence) g_done = fence; return 0; }" + mtl_src[m_wait.end():]
+          if (orig_mtl.count("{") - orig_mtl.count("}")) != (mtl_src.count("{") - mtl_src.count("}")):
+              raise SystemExit("Brace delta mismatch after nvn_mtl.m patch")
+
+          with open(mtl_path, "w", encoding="utf-8") as f:
+              f.write(mtl_src)
+
+          wait_fn_re = re.compile(
+              r'(?:^|\n)[ \t]*(?:static\s+)?(?:inline\s+)?'
+              r'(void|int|BOOL|bool|uint64_t|int64_t|uint32_t|int32_t)\s+'
+              r'(up_wait[a-zA-Z0-9_]*|tex_zero_fill|mtl_drain|mtl_suspend_drain|mtl_finish_gpu|mtl_wait_idle|mtl_wait_all)\s*'
+              r'\([^;{}]*\)\s*\{'
+          )
+          for dirpath, _, filenames in os.walk("nx2apple/engine/dm/gfx/nvn"):
+              for fn in sorted(filenames):
+                  if not fn.endswith((".m", ".mm", ".c", ".h", ".inc")):
+                      continue
+                  fp = os.path.join(dirpath, fn)
+                  with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                      orig = f.read()
+                  matches = list(wait_fn_re.finditer(orig))
+                  if not matches:
+                      continue
+                  txt = orig
+                  for m in reversed(matches):
+                      ret_type = m.group(1)
+                      if ret_type == "void":
+                          ret_stmt = "return;"
+                      else:
+                          m_ret = re.search(r'\breturn\s+([^;]+);', orig[m.end():m.end() + 300])
+                          ret_stmt = f"return {m_ret.group(1).strip() if m_ret else '0'};"
+                      txt = txt[:m.end()] + f"\n    if (dm_ci_no_mtl4()) {ret_stmt}" + txt[m.end():]
+                  if fp != mtl_path and fn.endswith((".m", ".mm", ".c")) and "dm_ci_no_mtl4" not in orig:
+                      txt = "#if TARGET_OS_IPHONE\n#define dm_ci_no_mtl4() (0)\n#else\nextern int dm_ci_no_mtl4(void);\n#endif\n" + txt
+                  if (orig.count("{") - orig.count("}")) != (txt.count("{") - txt.count("}")):
+                      raise SystemExit(f"Brace delta mismatch after GPU-wait patch in {fp}")
+                  with open(fp, "w", encoding="utf-8") as f:
+                      f.write(txt)
+          EOF
+
+      - name: Build IPA, RomFS.img, and Separate DLC (with optional mod.zip)
+        run: |
+          KEYS_FILE=$(find input/game -type f -iname "prod.keys" | head -n 1)
+          if [ -z "$KEYS_FILE" ]; then
+            echo "ไม่พบไฟล์ prod.keys"
+            exit 1
+          fi
+
+          if [ -f "input/mod.zip" ]; then
+            python3 - << 'EOF'
+          import os, shutil, zipfile
+          os.makedirs("input/mod_extracted", exist_ok=True)
+          with zipfile.ZipFile("input/mod.zip", "r") as zf:
+              zf.extractall("input/mod_extracted")
+          mod_romfs = None
+          for root, dirs, _ in os.walk("input/mod_extracted"):
+              for d in dirs:
+                  if d.lower() == "romfs":
+                      mod_romfs = os.path.join(root, d)
+                      break
+              if mod_romfs:
+                  break
+          if not mod_romfs:
+              raise SystemExit("พบไฟล์ mod.zip แต่ไม่พบโฟลเดอร์ romfs อยู่ด้านใน")
+          os.makedirs("input/mod_romfs_ready", exist_ok=True)
+          shutil.copytree(mod_romfs, "input/mod_romfs_ready", dirs_exist_ok=True)
+          print(f"Prepared mod RomFS overlay from: {mod_romfs}")
+          EOF
+          fi
+
+          cd nx2apple
+
+          set +e
+          if [ -d "../input/mod_romfs_ready" ]; then
+            .venv/bin/python - << 'EOF' "../input/game" -k "../$KEYS_FILE" --allow-other-metal
+          import os, runpy, shutil, subprocess, sys
+          mod_src = os.path.abspath("../input/mod_romfs_ready")
+          merged_targets = set()
+          def overlay_if_romfs(cmd_args):
+              if not isinstance(cmd_args, (list, tuple)):
+                  return
+              str_args = [str(a) for a in cmd_args]
+              if any("romfs.img" in a.lower() for a in str_args):
+                  for a in str_args:
+                      if os.path.isdir(a) and os.path.basename(a.rstrip("/\\")).lower() == "romfs":
+                          abs_dir = os.path.abspath(a)
+                          if abs_dir not in merged_targets:
+                              shutil.copytree(mod_src, abs_dir, dirs_exist_ok=True)
+                              merged_targets.add(abs_dir)
+          orig_popen = subprocess.Popen
+          class ModMergePopen(orig_popen):
+              def __init__(self, args, *pargs, **kwargs):
+                  overlay_if_romfs(args)
+                  super().__init__(args, *pargs, **kwargs)
+          subprocess.Popen = ModMergePopen
+          sys.argv = ["engine/scripts/build_ipa_from_nsp.py"] + sys.argv[1:]
+          runpy.run_path("engine/scripts/build_ipa_from_nsp.py", run_name="__main__")
+          EOF
+          else
+            .venv/bin/python engine/scripts/build_ipa_from_nsp.py "../input/game" -k "../$KEYS_FILE" --allow-other-metal
+          fi
+          BUILD_EXIT=$?
+          set -e
+
+          if [ "$BUILD_EXIT" -ne 0 ]; then
+            python3 - << 'EOF'
+          import glob
+          for label, pattern in [
+              ("IOS XCODEBUILD ERRORS", "../input/game/**/ios/pkg/build.log"),
+              ("BUILD IPA LOG ERRORS", "../input/game/**/logs/build_ipa.log"),
+              ("MAC HOST BUILD ERRORS", "../input/game/**/mac_host_build.log"),
+          ]:
+              logs = glob.glob(pattern, recursive=True)
+              if logs:
+                  with open(logs[0], "r", encoding="utf-8", errors="ignore") as f:
+                      errs = [l.rstrip() for l in f if "error:" in l]
+                  if errs:
+                      print(f"=== {label} ===")
+                      for l in errs[:30]:
+                          print(l)
+          EOF
+            exit "$BUILD_EXIT"
+          fi
+
+      - name: Strictly separate IPA, RomFS.img, and Separate DLC (aoc.zip)
+        run: |
+          python3 - << 'EOF'
+          import os, shutil, zipfile
+
+          ver = os.environ.get("APP_VERSION", "1.1.0")
+          os.makedirs("output", exist_ok=True)
+          os.makedirs("output_artifacts/ipa", exist_ok=True)
+          os.makedirs("output_artifacts/dlc", exist_ok=True)
+
+          ipa_candidates = []
+          for root, _, files in os.walk("."):
+              if root.startswith("./output"):
+                  continue
+              for fn in files:
+                  if fn.lower().endswith(".ipa") and fn != "DmProbe.ipa":
+                      fp = os.path.join(root, fn)
+                      ipa_candidates.append((os.path.getsize(fp), fp))
+          ipa_candidates.sort(reverse=True)
+          if not ipa_candidates:
+              raise SystemExit("ไม่พบไฟล์ .ipa ที่บิวเสร็จแล้ว")
+
+          _, best_ipa = ipa_candidates[0]
+          clean_ipa_name = f"NarutoStorm4-v{ver}-iOS.ipa"
+          clean_ipa_path = os.path.join("output", clean_ipa_name)
+
+          with zipfile.ZipFile(best_ipa, "r") as zin, zipfile.ZipFile(clean_ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  low = info.filename.lower()
+                  if low.endswith("/romfs.img") or "/aoc/" in low:
+                      continue
+                  zout.writestr(info, zin.read(info.filename))
+          shutil.copy2(clean_ipa_path, os.path.join("output_artifacts/ipa", clean_ipa_name))
+
+          romfs_candidates = []
+          for root, _, files in os.walk("."):
+              if root.startswith("./output"):
+                  continue
+              for fn in files:
+                  if fn.lower() == "romfs.img":
+                      fp = os.path.join(root, fn)
+                      romfs_candidates.append((os.path.getsize(fp), fp))
+          romfs_candidates.sort(reverse=True)
+          if not romfs_candidates:
+              raise SystemExit("ไม่พบไฟล์ RomFS.img ที่บิวเสร็จแล้ว")
+
+          _, best_romfs = romfs_candidates[0]
+          shutil.move(best_romfs, "output/RomFS.img")
+
+          aoc_imgs = []
+          for root, _, files in os.walk("."):
+              if root.startswith("./output") or root.startswith("./input"):
+                  continue
+              if os.path.basename(root).lower() == "aoc":
+                  for fn in sorted(files):
+                      if fn.lower().endswith(".img"):
+                          aoc_imgs.append((os.path.join(root, fn), fn))
+
+          if aoc_imgs:
+              dlc_zip_path = "output/aoc.zip"
+              with zipfile.ZipFile(dlc_zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                  seen = set()
+                  for fp, fn in aoc_imgs:
+                      if fn not in seen:
+                          zf.write(fp, arcname=f"aoc/{fn}")
+                          seen.add(fn)
+              shutil.copy2(dlc_zip_path, f"output_artifacts/dlc/NarutoStorm4-v{ver}-Separate-DLC-aoc.zip")
+
+          shutil.rmtree("input", ignore_errors=True)
+          shutil.rmtree("nx2apple", ignore_errors=True)
+          EOF
+          ls -lh output/
+
+      - name: Upload IPA, RomFS.img, and aoc.zip to separate Gofile.io links
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess, urllib.request
+
+          out_dir = "output"
+          all_files = sorted([os.path.join(out_dir, f) for f in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, f))])
+          if not all_files:
+              raise SystemExit("ไม่พบไฟล์ในโฟลเดอร์ output/ สำหรับอัปโหลด")
+
+          UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+          token = None
+          try:
+              acc_req = urllib.request.Request(
+                  "https://api.gofile.io/accounts",
+                  data=b"{}",
+                  headers={"Content-Type": "application/json", "User-Agent": UA},
+                  method="POST"
+              )
+              with urllib.request.urlopen(acc_req, timeout=20) as r:
+                  acc_data = json.loads(r.read().decode())
+              token = acc_data.get("data", {}).get("token")
+          except Exception as e:
+              print(f"Guest token fallback ({e}), using anonymous upload")
+
+          upload_endpoints = []
+          try:
+              srv_req = urllib.request.Request("https://api.gofile.io/servers", headers={"User-Agent": UA})
+              with urllib.request.urlopen(srv_req, timeout=20) as r:
+                  srv_data = json.loads(r.read().decode())
+              servers = srv_data.get("data", {}).get("servers") or srv_data.get("data", {}).get("serversAllZone") or []
+              upload_endpoints.extend([f"https://{s['name']}.gofile.io/contents/uploadfile" for s in servers[:3]])
+          except Exception:
+              pass
+          upload_endpoints.append("https://upload.gofile.io/uploadfile")
+
+          links = {}
+          for fpath in all_files:
+              fname = os.path.basename(fpath)
+              uploaded = False
+              last_err = ""
+              for ep in upload_endpoints:
+                  cmd = [
+                      "curl", "-sSL", "--connect-timeout", "30", "--max-time", "3600",
+                      "--retry", "2", "--retry-delay", "5",
+                  ]
+                  if token:
+                      cmd.extend(["-H", f"Authorization: Bearer {token}"])
+                  cmd.extend(["-F", f"file=@{fpath}"])
+                  cmd.append(ep)
+                  try:
+                      res_raw = subprocess.check_output(cmd).decode("utf-8", errors="ignore")
+                      res = json.loads(res_raw)
+                      if res.get("status") == "ok":
+                          page = res["data"].get("downloadPage")
+                          links[fname] = page
+                          uploaded = True
+                          break
+                      last_err = str(res)
+                  except Exception as e:
+                      last_err = str(e)
+              if not uploaded:
+                  raise SystemExit(f"อัปโหลด {fname} ไปยัง Gofile ไม่สำเร็จ: {last_err}")
+
+          summary_lines = ["## ลิงก์ดาวน์โหลดแยกไฟล์ (IPA / RomFS.img / Separate DLC aoc.zip)\n"]
+          release_notes = ["ลิงก์ดาวน์โหลดแยกไฟล์บน Gofile.io:"]
+          for k, v in links.items():
+              if k.lower().endswith(".ipa"):
+                  label = f"1. ไฟล์แอปติดตั้ง (`{k}`)"
+              elif k.lower() == "romfs.img":
+                  label = f"2. ไฟล์รอมเกม (`{k}`)"
+              elif k.lower() == "aoc.zip":
+                  label = f"3. ไฟล์ Separate DLC (`{k}`)"
+              else:
+                  label = f"- `{k}`"
+              summary_lines.append(f"- **{label}:** {v}")
+              release_notes.append(f"{label}: {v}")
+
+          with open("release_notes.txt", "w", encoding="utf-8") as rnf:
+              rnf.write("\n".join(release_notes) + "\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(summary_lines) + "\n")
+          EOF
+
+      - name: Upload Artifact 1 - iOS App (.ipa)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-1-iOS-IPA-Fallback
+          path: output_artifacts/ipa/*.ipa
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload Artifact 2 - Separate DLC (aoc.zip)
+        if: ${{ hashFiles('output_artifacts/dlc/*.zip') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NarutoStorm4-v${{ env.APP_VERSION || '1.1.0' }}-2-Separate-DLC-Fallback
+          path: output_artifacts/dlc/*.zip
+          compression-level: 0
+
+      - name: Create GitHub Release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-v${APP_VERSION}-${{ github.run_number }}-fb"
+          mkdir -p release_assets
+          find output -type f -size -1900M -exec cp {} release_assets/ \;
+
+          if [ -n "$(ls -A release_assets 2>/dev/null)" ]; then
+            gh release create "$TAG" release_assets/* \
+              -R "${{ github.repository }}" \
+              --title "Naruto Storm 4 v${APP_VERSION} Complete-Build-Fallback (Build #${{ github.run_number }})" \
+              --notes-file release_notes.txt
+          fi
